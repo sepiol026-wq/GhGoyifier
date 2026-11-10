@@ -23,17 +23,28 @@ def issue_comment_message(
     if event.action != "created":
         return None
 
-    is_pr = event.issue.pull_request is not None
-    label = "PR" if is_pr else "issue"
-    body = truncate(event.comment.body, 300)
-    return (
-        f"<b>💬 {user_link(event.comment.user)} commented on "
-        f'<a href="{event.issue.html_url}">{label} #{event.issue.number}</a> '
-        f"in {repo_link(event.repository)}</b>\n"
-        f"<i>{_e(event.issue.title)}</i>\n"
-        f'<blockquote expandable>{_e(body)}</blockquote>\n'
-        f'<a href="{event.comment.html_url}">View comment</a>'
-    )
+    is_pr = event.issue.pull_request is not None or "/pull/" in str(event.issue.html_url or "")
+    body = truncate(event.comment.body, 1200)
+    if is_pr:
+        pr_url = f"https://github.com/{event.repository.full_name}/pull/{event.issue.number}" if "/pull/" not in event.issue.html_url else event.issue.html_url
+        header = (
+            f"<b>💬 {user_link(event.comment.user)} commented on "
+            f'<a href="{pr_url}">PR #{event.issue.number}</a> '
+            f"in {repo_link(event.repository)}:</b>"
+        )
+    else:
+        header = (
+            f"<b>💬 {user_link(event.comment.user)} commented on "
+            f'<a href="{event.issue.html_url}">Issue #{event.issue.number}</a> '
+            f"in {repo_link(event.repository)}:</b>"
+        )
+    parts = [header]
+    if event.issue.title:
+        parts.append(f"<i>{_e(event.issue.title)}</i>")
+    if body:
+        parts.append(f"<blockquote expandable>{_e(body)}</blockquote>")
+    parts.append(f'<a href="{event.comment.html_url}">View comment</a>')
+    return "\n".join(parts)
 
 
 register("issue_comment", IssueCommentEvent, issue_comment_message)

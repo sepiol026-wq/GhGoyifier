@@ -50,6 +50,7 @@ class PullRequest(_Base):
     additions: int | None = None
     deletions: int | None = None
     changed_files: int | None = None
+    commits: int | None = None
 
 
 class Comment(_Base):

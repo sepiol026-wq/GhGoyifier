@@ -109,23 +109,38 @@ def button_icon(text: str) -> tuple[str, str | None]:
 
 
 def extract_github_buttons(text: str, markup: dict | None = None) -> tuple[str, dict | None]:
+    if markup and markup.get("inline_keyboard"):
+        return text, markup
     links: list[tuple[str, str]] = []
 
-    def replace(match: re.Match[str]) -> str:
-        url = match.group(1) or match.group(3)
-        label = re.sub(r"<[^>]+>", "", match.group(2) or "Open on GitHub").strip()
-        if not any(existing == url for existing, _ in links):
+    # Match trailing standalone link line(s) at the end of the text
+    pattern = re.compile(r"(?:\n\s*<a href=[\"'](https?://[^\"']+)[\"'][^>]*>(.*?)</a>\s*)+$", re.IGNORECASE)
+    m = pattern.search(text)
+    if m:
+        action_block = m.group(0)
+        text = text[:m.start()].rstrip()
+        for link_m in re.finditer(r"<a href=[\"'](https?://[^\"']+)[\"'][^>]*>(.*?)</a>", action_block, re.IGNORECASE):
+            url = link_m.group(1)
+            label = re.sub(r"<[^>]+>", "", link_m.group(2) or "Open on GitHub").strip()
             links.append((url, label or "Open on GitHub"))
-        return label or "Open on GitHub"
+    else:
+        # Check for bare trailing URL
+        bare_m = re.search(r"\n\s*(https?://github\.com/[^\s<]+)\s*$", text, re.IGNORECASE)
+        if bare_m:
+            url = bare_m.group(1)
+            text = text[:bare_m.start()].rstrip()
+            links.append((url, "Open on GitHub"))
 
-    text = _link_re.sub(replace, text)
+    if not links:
+        # As fallback, find any github link in text without stripping it
+        any_m = re.search(r"<a href=[\"'](https?://github\.com/[^\"']+)[\"'][^>]*>(.*?)</a>", text, re.IGNORECASE)
+        if any_m:
+            links.append((any_m.group(1), "Open on GitHub"))
+
     if not links:
         return text, markup
     rows = [[{"text": label, "url": url, "icon_custom_emoji_id": EMOJI["🔗"][0]}] for url, label in links]
-    if markup and "inline_keyboard" in markup:
-        markup = {**markup, "inline_keyboard": [*markup["inline_keyboard"], *rows]}
-    elif not markup:
-        markup = {"inline_keyboard": rows}
+    markup = {"inline_keyboard": rows}
     return text, markup
 
 

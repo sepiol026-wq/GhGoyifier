@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -69,6 +70,7 @@ event_labels = {
     "pull_request": "Pull request",
     "issues": "Issue",
     "issue_comment": "Issue comment",
+    "pull_request_comment": "Pull request comment",
     "pull_request_review": "Pull request review",
     "pull_request_review_comment": "Pull request review comment",
     "commit_comment": "Commit comment",
@@ -113,17 +115,53 @@ _delivery_retry_at: dict[int, float] = {}
 _event_watermarks: dict[str, str] = {}
 _commit_watermarks: dict[str, str] = {}
 _delivered_commit_heads: set[str] = set()
+_branches_cache: dict[str, list[dict]] = {}
+_event_delivery_attempts: dict[str, int] = defaultdict(int)
 _max_new_events_per_repo = 10
 _started_at = time.time()
 _primed = False
 _log = logging.getLogger("goyifi.polling")
+
+_state_file = Path("secrets/polling_state.json")
+
+
+def _load_state() -> None:
+    global _event_watermarks, _commit_watermarks, _delivered_commit_heads
+    try:
+        if _state_file.exists():
+            data = json.loads(_state_file.read_text(encoding="utf-8"))
+            _event_watermarks.update(data.get("events", {}))
+            _commit_watermarks.update(data.get("commits", {}))
+            _delivered_commit_heads.update(data.get("heads", []))
+            _log.info(
+                "loaded polling state: %s events, %s commits, %s heads",
+                len(_event_watermarks),
+                len(_commit_watermarks),
+                len(_delivered_commit_heads),
+            )
+    except Exception as exc:
+        _log.warning("failed to load polling state: %s", exc)
+
+
+def _save_state() -> None:
+    try:
+        _state_file.parent.mkdir(parents=True, exist_ok=True)
+        recent_heads = list(_delivered_commit_heads)[-30000:]
+        data = {
+            "events": _event_watermarks,
+            "commits": _commit_watermarks,
+            "heads": recent_heads,
+        }
+        _state_file.write_text(json.dumps(data), encoding="utf-8")
+    except Exception as exc:
+        _log.warning("failed to save polling state: %s", exc)
 
 
 def _headers_for(token: str | None, cache_key: str) -> dict[str, str]:
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "Goyifier"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    if cache_key.startswith(("events:", "branches:", "commits:", "commit-range:", "commit:")):
+    if cache_key.startswith(("commit-range:", "commit:", "pr:")):
         return headers
     previous = _headers.get(cache_key, {})
     if previous.get("etag"):
@@ -177,12 +215,32 @@ def _event_subject(event_type: str, payload: dict) -> dict:
     return next(((payload.get(name) or {}) for name in subject_order if payload.get(name)), {})
 
 
+def _web_url_from_api(url: str, repo: str) -> str:
+    if not url:
+        return f"https://github.com/{repo}"
+    if url.startswith("https://github.com/"):
+        return url
+    m = re.match(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)", url)
+    if m:
+        return f"https://github.com/{m.group(1)}/{m.group(2)}/pull/{m.group(3)}"
+    m = re.match(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/issues/(\d+)", url)
+    if m:
+        return f"https://github.com/{m.group(1)}/{m.group(2)}/issues/{m.group(3)}"
+    m = re.match(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/commits/([0-9a-fA-F]+)", url)
+    if m:
+        return f"https://github.com/{m.group(1)}/{m.group(2)}/commit/{m.group(3)}"
+    m = re.match(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/releases/(\d+)", url)
+    if m:
+        return f"https://github.com/{m.group(1)}/{m.group(2)}/releases"
+    return f"https://github.com/{repo}"
+
+
 async def _event_text(session: aiohttp.ClientSession, repo: str, event: dict, token: str | None, lang: str = "en") -> tuple[str, str, str]:
     event_type = _event_names.get(str(event.get("type")), "github")
     payload = event.get("payload") or {}
     actor = html.escape(str((event.get("actor") or {}).get("display_login") or (event.get("actor") or {}).get("login") or "GitHub"))
     action = html.escape(str(payload.get("action") or "updated"))
-    title = html.escape(str((payload.get("release") or {}).get("name") or (payload.get("issue") or {}).get("title") or (payload.get("pull_request") or {}).get("title") or ""))
+
     if event_type == "push":
         branch = str(payload.get("ref") or "refs/heads/main").removeprefix("refs/heads/")
         commits = list(payload.get("commits") or [])
@@ -208,7 +266,7 @@ async def _event_text(session: aiohttp.ClientSession, repo: str, event: dict, to
             added = [str(x.get("filename")) for x in files if x.get("status") == "added"]
             removed = [str(x.get("filename")) for x in files if x.get("status") == "removed"]
             modified = [str(x.get("filename")) for x in files if x.get("status") not in {"added", "removed"} and x.get("filename")]
-            block = f'<blockquote expandable><b>Commit #{html.escape(sha[:7])} by {author_name} ({author})</b>\n<i>{message}</i>\n'
+            block = f'<blockquote expandable><b><a href="{url}">Commit #{html.escape(sha[:7])}</a> by {author_name} ({author})</b>\n<i>{message}</i>\n'
             if added:
                 block += f"\n<b>🖊 Created files:</b>\n<code>{html.escape(chr(10).join(added))}</code>\n"
             if removed:
@@ -221,9 +279,187 @@ async def _event_text(session: aiohttp.ClientSession, repo: str, event: dict, to
                 deleted_lines = stats.get("deletions", sum(int(x.get("deletions") or 0) for x in files))
                 block += f"\n<b>⌨️ Diff:</b>\n➕ {added_lines}\n➖ {deleted_lines}\n"
             blocks.append(block + "</blockquote>")
-        compare_url = f"https://github.com/{repo}/compare/{before}...{head}" if before and head else f"https://github.com/{repo}/commits/{branch}"
-        return f'<b>📏 On {html.escape(repo)}:{html.escape(branch)} new commits!</b>\n{len(commits)} commits pushed.\n\n' + "\n".join(blocks), compare_url, "Compare changes"
+        if len(commits) == 1 and commits[0].get("html_url"):
+            btn_url = commits[0].get("html_url") or f"https://github.com/{repo}/commit/{commits[0].get('sha') or commits[0].get('id')}"
+            btn_label = "Открыть коммит" if lang == "ru" else "Open commit"
+        else:
+            btn_url = f"https://github.com/{repo}/compare/{before}...{head}" if before and head else f"https://github.com/{repo}/commits/{branch}"
+            btn_label = "Сравнить изменения" if lang == "ru" else "Compare changes"
+        return f'<b>📏 On <a href="https://github.com/{html.escape(repo)}"><code>{html.escape(repo)}</code></a>:<a href="https://github.com/{html.escape(repo)}/tree/{html.escape(branch)}"><code>{html.escape(branch)}</code></a> new commits!</b>\n{len(commits)} commits pushed.\n\n' + "\n".join(blocks), btn_url, btn_label
+
+    if event_type == "pull_request":
+        pr_raw = payload.get("pull_request") or {}
+        number = payload.get("number") or pr_raw.get("number")
+        pr_url = f"https://github.com/{repo}/pull/{number}" if number else f"https://github.com/{repo}/pulls"
+        pr_detail = None
+        if number:
+            status, _, pr_detail = await _get(session, f"/repos/{repo}/pulls/{number}", token, f"pr:{repo}:{number}")
+        pr = {**pr_raw, **(pr_detail if status == 200 and isinstance(pr_detail, dict) else {})}
+        is_merged = bool(action == "merged" or pr.get("merged"))
+
+        if (action == "closed" or action == "merged") and is_merged:
+            icon, verb = "🟣", "слил" if lang == "ru" else "merged"
+        elif action == "closed":
+            icon, verb = "🔴", "закрыл" if lang == "ru" else "closed"
+        elif action == "opened":
+            icon, verb = "📝", "открыл" if lang == "ru" else "opened"
+        elif action == "reopened":
+            icon, verb = "🔄", "переоткрыл" if lang == "ru" else "reopened"
+        elif action == "synchronize":
+            icon, verb = "⚡", "обновил" if lang == "ru" else "updated"
+        elif action == "ready_for_review":
+            icon, verb = "👀", "подготовил к проверке" if lang == "ru" else "ready for review"
+        else:
+            icon, verb = "📝", action
+
+        pr_num_str = f"#{number}" if number else ""
+        header = f"<b>{icon} На <code>{html.escape(repo)}</code> {actor} {verb} запрос <a href=\"{pr_url}\">{pr_num_str}</a>!</b>" if lang == "ru" else f"<b>{icon} On <code>{html.escape(repo)}</code> {actor} {verb} pull request <a href=\"{pr_url}\">{pr_num_str}</a>!</b>"
+        parts = [header]
+
+        pr_title = html.escape(str(pr.get("title") or ""))
+        if pr_title:
+            parts.append(f"<i>{pr_title}</i>")
+
+        head_ref = html.escape(str((pr.get("head") or {}).get("ref") or ""))
+        base_ref = html.escape(str((pr.get("base") or {}).get("ref") or "main"))
+        if head_ref and base_ref:
+            parts.append(f"<b>Ветка:</b> <code>{head_ref}</code> → <code>{base_ref}</code>" if lang == "ru" else f"<b>Branch:</b> <code>{head_ref}</code> → <code>{base_ref}</code>")
+
+        pr_author = (pr.get("user") or {}).get("login")
+        if pr_author and pr_author != actor:
+            parts.append(f"<b>Автор:</b> @{html.escape(str(pr_author))}" if lang == "ru" else f"<b>Author:</b> @{html.escape(str(pr_author))}")
+
+        pr_body = pr.get("body")
+        if pr_body:
+            parts.append(f"<blockquote expandable>{html.escape(str(pr_body)[:1200])}</blockquote>")
+
+        additions = pr.get("additions")
+        deletions = pr.get("deletions")
+        changed_files = pr.get("changed_files")
+        commits_cnt = pr.get("commits")
+        stats_items = []
+        if additions is not None: stats_items.append(f"➕ {additions}")
+        if deletions is not None: stats_items.append(f"➖ {deletions}")
+        if changed_files is not None: stats_items.append(f"📁 {changed_files}")
+        if commits_cnt is not None: stats_items.append(f"⌨️ {commits_cnt}")
+        if stats_items:
+            parts.append(("<b>Дифф:</b> " if lang == "ru" else "<b>Diff:</b> ") + " ".join(stats_items))
+
+        btn_url = pr.get("html_url") or pr_url
+        btn_label = "Открыть запрос" if lang == "ru" else "Open pull request"
+        return "\n".join(parts), btn_url, btn_label
+
+    if event_type == "issue_comment":
+        issue = payload.get("issue") or {}
+        comment = payload.get("comment") or {}
+        is_pr = bool(issue.get("pull_request") or "/pull/" in str(issue.get("html_url") or ""))
+        number = issue.get("number")
+        num_str = f"#{number}" if number else ""
+        issue_url = issue.get("html_url") or f"https://github.com/{repo}/{'pull' if is_pr else 'issues'}/{number}"
+        comment_url = comment.get("html_url") or f"{issue_url}#issuecomment-{comment.get('id') or ''}"
+        comment_author = html.escape(str((comment.get("user") or {}).get("login") or actor))
+
+        if is_pr:
+            header = f"<b>💬 На <code>{html.escape(repo)}</code> @{comment_author} оставил комментарий к <a href=\"{issue_url}\">PR {num_str}</a>:</b>" if lang == "ru" else f"<b>💬 On <code>{html.escape(repo)}</code> @{comment_author} commented on <a href=\"{issue_url}\">PR {num_str}</a>:</b>"
+        else:
+            header = f"<b>💬 На <code>{html.escape(repo)}</code> @{comment_author} оставил комментарий к <a href=\"{issue_url}\">задаче {num_str}</a>:</b>" if lang == "ru" else f"<b>💬 On <code>{html.escape(repo)}</code> @{comment_author} commented on <a href=\"{issue_url}\">Issue {num_str}</a>:</b>"
+
+        parts = [header]
+        issue_title = html.escape(str(issue.get("title") or ""))
+        if issue_title:
+            parts.append(f"<i>{issue_title}</i>")
+        comment_body = comment.get("body")
+        if comment_body:
+            parts.append(f"<blockquote expandable>{html.escape(str(comment_body)[:1200])}</blockquote>")
+
+        btn_label = "Открыть комментарий" if lang == "ru" else "Open comment"
+        return "\n".join(parts), comment_url, btn_label
+
+    if event_type == "pull_request_review":
+        pr = payload.get("pull_request") or {}
+        review = payload.get("review") or {}
+        number = pr.get("number") or payload.get("number")
+        pr_url = f"https://github.com/{repo}/pull/{number}" if number else f"https://github.com/{repo}/pulls"
+        review_url = review.get("html_url") or pr_url
+        pr_detail = None
+        if number:
+            status, _, pr_detail = await _get(session, f"/repos/{repo}/pulls/{number}", token, f"pr:{repo}:{number}")
+        pr_title = html.escape(str((pr_detail if status == 200 and isinstance(pr_detail, dict) else {}).get("title") or pr.get("title") or ""))
+        state = str(review.get("state") or payload.get("action") or "").lower()
+        state_labels = {
+            "approved": "✅ Одобрено" if lang == "ru" else "✅ Approved",
+            "changes_requested": "⚠️ Запрошены изменения" if lang == "ru" else "⚠️ Changes requested",
+            "commented": "💬 Комментарий" if lang == "ru" else "💬 Commented",
+            "dismissed": "⚪ Отклонено" if lang == "ru" else "⚪ Dismissed",
+        }
+        state_str = state_labels.get(state, state.title())
+        review_author = html.escape(str((review.get("user") or {}).get("login") or actor))
+
+        header = f"<b>🔍 На <code>{html.escape(repo)}</code> @{review_author} проверил <a href=\"{pr_url}\">PR #{number}</a>:</b>" if lang == "ru" else f"<b>🔍 On <code>{html.escape(repo)}</code> @{review_author} reviewed <a href=\"{pr_url}\">PR #{number}</a>:</b>"
+        parts = [header]
+        if pr_title:
+            parts.append(f"<i>{pr_title}</i>")
+        parts.append(f"<b>Статус:</b> {state_str}" if lang == "ru" else f"<b>Status:</b> {state_str}")
+        review_body = review.get("body")
+        if review_body:
+            parts.append(f"<blockquote expandable>{html.escape(str(review_body)[:1200])}</blockquote>")
+
+        btn_label = "Открыть проверку" if lang == "ru" else "Open review"
+        return "\n".join(parts), review_url, btn_label
+
+    if event_type == "pull_request_review_comment":
+        pr = payload.get("pull_request") or {}
+        comment = payload.get("comment") or {}
+        number = pr.get("number") or payload.get("number")
+        pr_url = f"https://github.com/{repo}/pull/{number}" if number else f"https://github.com/{repo}/pulls"
+        comment_url = comment.get("html_url") or pr_url
+        pr_detail = None
+        if number:
+            status, _, pr_detail = await _get(session, f"/repos/{repo}/pulls/{number}", token, f"pr:{repo}:{number}")
+        pr_title = html.escape(str((pr_detail if status == 200 and isinstance(pr_detail, dict) else {}).get("title") or pr.get("title") or ""))
+        comment_author = html.escape(str((comment.get("user") or {}).get("login") or actor))
+        path = html.escape(str(comment.get("path") or ""))
+        diff_hunk = str(comment.get("diff_hunk") or "")
+
+        header = f"<b>💬 На <code>{html.escape(repo)}</code> @{comment_author} оставил комментарий к коду в <a href=\"{pr_url}\">PR #{number}</a>:</b>" if lang == "ru" else f"<b>💬 On <code>{html.escape(repo)}</code> @{comment_author} inline review on <a href=\"{pr_url}\">PR #{number}</a>:</b>"
+        parts = [header]
+        if pr_title:
+            parts.append(f"<i>{pr_title}</i>")
+        if path:
+            parts.append(f"<b>Файл:</b> <code>{path}</code>" if lang == "ru" else f"<b>File:</b> <code>{path}</code>")
+        if diff_hunk:
+            parts.append(f"<pre><code>{html.escape(diff_hunk[:300])}</code></pre>")
+        comment_body = comment.get("body")
+        if comment_body:
+            parts.append(f"<blockquote expandable>{html.escape(str(comment_body)[:1200])}</blockquote>")
+
+        btn_label = "Открыть комментарий" if lang == "ru" else "Open comment"
+        return "\n".join(parts), comment_url, btn_label
+
+    if event_type == "issues":
+        issue = payload.get("issue") or {}
+        number = issue.get("number") or payload.get("number")
+        issue_url = issue.get("html_url") or f"https://github.com/{repo}/issues/{number}"
+        action_verbs = {
+            "opened": "открыл задачу" if lang == "ru" else "opened issue",
+            "closed": "закрыл задачу" if lang == "ru" else "closed issue",
+            "reopened": "переоткрыл задачу" if lang == "ru" else "reopened issue",
+        }
+        verb = action_verbs.get(action, f"{action} задачу" if lang == "ru" else f"{action} issue")
+        header = f"<b>⚠️ На <code>{html.escape(repo)}</code> @{actor} {verb} <a href=\"{issue_url}\">#{number}</a>!</b>" if lang == "ru" else f"<b>⚠️ On <code>{html.escape(repo)}</code> @{actor} {verb} <a href=\"{issue_url}\">#{number}</a>!</b>"
+        parts = [header]
+        issue_title = html.escape(str(issue.get("title") or ""))
+        if issue_title:
+            parts.append(f"<i>{issue_title}</i>")
+        body = issue.get("body")
+        if body:
+            parts.append(f"<blockquote expandable>{html.escape(str(body)[:1200])}</blockquote>")
+
+        btn_label = "Открыть задачу" if lang == "ru" else "Open issue"
+        return "\n".join(parts), issue_url, btn_label
+
     label = event_label(lang, event_type)
+    title = html.escape(str((payload.get("release") or {}).get("name") or (payload.get("issue") or {}).get("title") or ""))
     parts = [f"<b>{html.escape(label)}</b>", f"<code>{html.escape(repo)}</code>", f"{actor} {action}"]
     if title:
         parts.append(f"<i>{title}</i>")
@@ -235,8 +471,6 @@ async def _event_text(session: aiohttp.ClientSession, repo: str, event: dict, to
     body = subject.get("body")
     if body:
         parts.append(f"<blockquote expandable>{html.escape(str(body)[:1500])}</blockquote>")
-    if event_type == "pull_request" and action == "synchronize":
-        parts.append("<b>New commits pushed to this pull request.</b>")
     if event_type in {"create", "delete"} and payload.get("ref"):
         parts.append(f"Reference: <code>{html.escape(str(payload['ref']))}</code> ({html.escape(str(payload.get('ref_type') or 'ref'))})")
     if event_type == "fork" and payload.get("forkee"):
@@ -261,19 +495,14 @@ async def _event_text(session: aiohttp.ClientSession, repo: str, event: dict, to
         url = f"https://github.com/{repo}/{('tree' if ref_type == 'branch' else 'releases/tag' if ref_type == 'tag' else 'blob')}/{payload['ref']}"
     else:
         url = subject.get("html_url") or f"https://github.com/{repo}"
-    label = {
-        "pull_request": "Open pull request",
-        "issues": "Open issue",
-        "release": "Open release",
-        "discussion": "Open discussion",
-        "issue_comment": "Open comment",
-        "pull_request_review": "Open review",
-        "pull_request_review_comment": "Open review comment",
-        "commit_comment": "Open comment",
-        "workflow_run": "Open workflow",
-        "deployment_status": "Open deployment",
-    }.get(event_type, "Open on GitHub")
-    return "\n".join(parts), str(url), label
+    btn_label = {
+        "release": "Open release" if lang != "ru" else "Открыть релиз",
+        "discussion": "Open discussion" if lang != "ru" else "Открыть обсуждение",
+        "commit_comment": "Open comment" if lang != "ru" else "Открыть комментарий",
+        "workflow_run": "Open workflow" if lang != "ru" else "Открыть workflow",
+        "deployment_status": "Open deployment" if lang != "ru" else "Открыть деплой",
+    }.get(event_type, "Open on GitHub" if lang != "ru" else "Открыть на GitHub")
+    return "\n".join(parts), str(url), btn_label
 
 
 def _event_key(repo: str, event: dict) -> str:
@@ -298,11 +527,16 @@ def _event_key(repo: str, event: dict) -> str:
 
 def _notification_text(item: dict, repo: str, lang: str = "en") -> tuple[str, str, str]:
     subject = item.get("subject") or {}
-    kind = html.escape(event_label(lang, str(subject.get("type") or "").lower()))
+    subject_type = str(subject.get("type") or "").lower()
+    raw_url = subject.get("latest_comment_html_url") or subject.get("html_url") or subject.get("url") or subject.get("latest_comment_url") or ""
+    url = _web_url_from_api(raw_url, repo)
+    kind = html.escape(event_label(lang, subject_type))
     title = html.escape(str(subject.get("title") or "GitHub notification"))
     reason = html.escape(str(item.get("reason") or "subscribed"))
-    url = subject.get("latest_comment_url") or subject.get("html_url") or f"https://github.com/{repo}"
-    return f'<b>GitHub {kind}</b>\n<code>{html.escape(repo)}</code>\n<i>{title}</i>\nReason: {reason}', str(url), "Open on GitHub"
+    btn_label = "Открыть на GitHub" if lang == "ru" else "Open on GitHub"
+    m = re.search(r"/(?:pull|issues)/(\d+)", url)
+    target = f' <a href="{url}">#{m.group(1)}</a>' if m else ""
+    return f'<b>GitHub {kind}{target}</b>\n<code>{html.escape(repo)}</code>\n<i>{title}</i>\nReason: {reason}', str(url), btn_label
 
 
 async def _send(bot: GoyBot, integration: Integration, rendered: tuple[str, str, str]) -> bool:
@@ -318,7 +552,16 @@ async def _send(bot: GoyBot, integration: Integration, rendered: tuple[str, str,
     except Exception as exc:
         reason = re.search(r"(?:Bad Request|Forbidden|Too Many Requests):[^'\"\n}]*", str(exc))
         detail = reason.group(0)[:180] if reason else type(exc).__name__
-        delay = 300 if any(value in detail.lower() for value in ("chat not found", "thread not found", "bot was kicked", "bot was blocked")) else 30
+        is_dead_chat = any(value in detail.lower() for value in ("chat not found", "thread not found", "bot was kicked", "bot was blocked", "chat is deactivated", "user is deactivated"))
+        if is_dead_chat:
+            _delivery_retry_at[integration.id] = time.monotonic() + 86400 * 30
+            _log.warning("dead destination integration=%s chat=%s topic=%s reason=%s, deleting integration", integration.id, chat.chat_id, chat.topic_id, detail)
+            try:
+                await Integration.filter(id=integration.id).delete()
+            except Exception:
+                pass
+            return False
+        delay = 30
         _delivery_retry_at[integration.id] = time.monotonic() + delay
         _log.warning("delivery failed integration=%s chat=%s topic=%s error=%s reason=%s retry_in=%s", integration.id, chat.chat_id, chat.topic_id, type(exc).__name__, detail, delay)
         return False
@@ -334,33 +577,56 @@ async def _send_push(session: aiohttp.ClientSession, bot: GoyBot, integration: I
     payload = event.get("payload") or {}
     ref = str(payload.get("ref") or "refs/heads/main")
     head = str(payload.get("head") or payload.get("after") or "")
-    key = f"{_destination_key(integration)}:{repo}:{ref}"
-    head_key = f"{key}:head:{head}:before:{payload.get('before') or ''}"
+    dest = _destination_key(integration)
+    head_key = f"{dest}:{repo}:head:{head}:before:{payload.get('before') or ''}"
     if head and head_key in _delivered_commit_heads:
         return True
     commits = list(payload.get("commits") or [])
     expected_count = max(int(payload.get("size") or 0), int(payload.get("distinct_size") or 0))
     if not commits or len(commits) < expected_count:
         before = payload.get("before")
-        if not before or not head:
-            return False
-        status, _, compared = await _get(session, f"/repos/{repo}/compare/{before}...{head}", token, f"commit-range:{repo}:{before}:{head}")
-        if status != 200 or not isinstance(compared, dict):
-            return False
-        commits = compared.get("commits") or []
-        if not commits or len(commits) < expected_count or len(commits) < int(compared.get("total_commits") or 0):
-            return False
-    if any(not (commit.get("sha") or commit.get("id")) for commit in commits):
-        return False
-    commits = [commit for commit in commits if f"{key}:commit:{commit.get('sha') or commit.get('id')}" not in _delivered_commit_heads]
+        if not before or not head or before == "0000000000000000000000000000000000000000":
+            if head:
+                status, _, head_commit = await _get(session, f"/repos/{repo}/commits/{head}", token, f"commit:{repo}:{head}")
+                if status == 200 and isinstance(head_commit, dict):
+                    commits = [head_commit]
+        else:
+            status, _, compared = await _get(session, f"/repos/{repo}/compare/{before}...{head}", token, f"commit-range:{repo}:{before}:{head}")
+            if status == 200 and isinstance(compared, dict):
+                commits = compared.get("commits") or []
+
+    # Filter out invalid commits
+    commits = [c for c in commits if c.get("sha") or c.get("id")]
+
+    # Deduplicate commits per destination: once a commit SHA has been delivered to this destination for this repo, NEVER send it again!
+    commits = [c for c in commits if f"{dest}:{repo}:commit:{c.get('sha') or c.get('id')}" not in _delivered_commit_heads]
+
+    # Filter out non-distinct commits
+    commits = [c for c in commits if c.get("distinct") is not False]
+
+    # Filter out pure merge commits if no code commits:
+    def _is_merge_commit(c: dict) -> bool:
+        msg = str((c.get("commit") or {}).get("message") or c.get("message") or "").strip()
+        parents = c.get("parents") or []
+        return len(parents) > 1 or msg.startswith("Merge pull request #") or msg.startswith("Merge branch ")
+
+    code_commits = [c for c in commits if not _is_merge_commit(c)]
+    if commits and not code_commits:
+        has_file_changes = any(bool(c.get("files") or (c.get("stats") or {}).get("total")) for c in commits)
+        if not has_file_changes:
+            if head:
+                _delivered_commit_heads.add(head_key)
+            return True
+
     if commits:
         event = {**event, "payload": {**payload, "commits": commits, "size": len(commits), "distinct_size": len(commits)}}
         rendered = await _event_text(session, repo, event, token, await Chat.get_language(integration.chat.chat_id))
         if not await _send(bot, integration, rendered):
             return False
-        _delivered_commit_heads.update(f"{key}:commit:{commit.get('sha') or commit.get('id')}" for commit in commits)
+        _delivered_commit_heads.update(f"{dest}:{repo}:commit:{c.get('sha') or c.get('id')}" for c in commits)
     if head:
         _delivered_commit_heads.add(head_key)
+        _commit_watermarks[f"{dest}:{repo}:{ref}"] = head
     return True
 
 
@@ -480,7 +746,6 @@ async def _poll_events(session: aiohttp.ClientSession, bot: GoyBot, integrations
                 _event_watermarks[key] = f"{newest.get('created_at') or ''}:{newest.get('id') or ''}"
             continue
         delivered = 0
-        delivery_pending = False
         newest_marker = watermark
         for event in ordered:
             marker = f"{event.get('created_at') or ''}:{event.get('id') or ''}"
@@ -488,6 +753,7 @@ async def _poll_events(session: aiohttp.ClientSession, bot: GoyBot, integrations
                 continue
             event_key = f"{_event_key(repo, event)}:{key}"
             if event_key in _seen:
+                newest_marker = max(newest_marker, marker)
                 continue
             event_type = _event_names.get(str(event.get("type")))
             if not event_type:
@@ -508,15 +774,17 @@ async def _poll_events(session: aiohttp.ClientSession, bot: GoyBot, integrations
                 else:
                     delivery_failed = True
             if delivery_failed:
-                delivery_pending = True
-                continue
+                _event_delivery_attempts[event_key] += 1
+                if _event_delivery_attempts[event_key] < 3:
+                    break
+                _log.warning("dropping stalled event %s on %s after 3 failed attempts", event_key, repo)
             if not enabled or all(f"{event_key}:{_destination_key(integration)}" in _seen for integration in enabled):
                 _seen.add(event_key)
             newest_marker = max(newest_marker, marker)
             delivered += 1
             if delivered >= _max_new_events_per_repo:
                 break
-        _event_watermarks[key] = watermark if delivery_pending else newest_marker
+        _event_watermarks[key] = newest_marker
         _log.info("events processed repo=%s new=%s", repo, delivered)
 
 
@@ -528,8 +796,13 @@ async def _poll_commits(session: aiohttp.ClientSession, bot: GoyBot, integration
             continue
         by_repo[(item.repository_name, token or "")].append(item)
     for (repo, token), items in by_repo.items():
-        branch_status, _, branches = await _get(session, f"/repos/{repo}/branches?per_page=100", token or None, f"branches:{repo}:{hash(token)}")
-        if branch_status != 200 or not isinstance(branches, list):
+        cache_key = f"branches:{repo}:{hash(token)}"
+        branch_status, _, branches = await _get(session, f"/repos/{repo}/branches?per_page=100", token or None, cache_key)
+        if branch_status == 304:
+            branches = _branches_cache.get(cache_key, [])
+        elif branch_status == 200 and isinstance(branches, list):
+            _branches_cache[cache_key] = branches
+        else:
             _log.info("branches fetch repo=%s status=%s items=%s", repo, branch_status, len(branches) if isinstance(branches, list) else 0)
             if branch_status in (301, 302, 308):
                 await _auto_fix_moved_repo(session, repo, token or None)
@@ -540,6 +813,8 @@ async def _poll_commits(session: aiohttp.ClientSession, bot: GoyBot, integration
                 continue
             key = f"commits:{repo}:{hash(token)}:{branch}"
             status, _, commits = await _get(session, f"/repos/{repo}/commits?sha={branch}&per_page=20", token or None, key)
+            if status == 304:
+                continue
             if status != 200 or not isinstance(commits, list) or not commits:
                 _log.info("commits fetch repo=%s branch=%s status=%s items=%s", repo, branch, status, len(commits) if isinstance(commits, list) else 0)
                 continue
@@ -552,7 +827,8 @@ async def _poll_commits(session: aiohttp.ClientSession, bot: GoyBot, integration
                     continue
                 if latest == previous:
                     continue
-                if f"{cursor_key}:head:{latest}:before:{previous}" in _delivered_commit_heads:
+                dest = _destination_key(integration)
+                if f"{dest}:{repo}:head:{latest}:before:{previous}" in _delivered_commit_heads:
                     _commit_watermarks[cursor_key] = latest
                     continue
                 status, _, compared = await _get(session, f"/repos/{repo}/compare/{previous}...{latest}", token or None, f"commit-range:{repo}:{branch}:{previous}:{latest}")
@@ -567,8 +843,11 @@ async def _poll_commits(session: aiohttp.ClientSession, bot: GoyBot, integration
                             break
                         new_commits.append(commit)
                     else:
+                        _log.warning("previous commit %s not found for %s:%s, advancing cursor", previous[:7], repo, branch)
+                        _commit_watermarks[cursor_key] = latest
                         continue
                 if not new_commits:
+                    _commit_watermarks[cursor_key] = latest
                     continue
                 event = {"type": "PushEvent", "repo": {"name": repo}, "payload": {"ref": f"refs/heads/{branch}", "before": previous, "head": latest, "size": len(new_commits), "commits": new_commits}}
                 if await _send_push(session, bot, integration, repo, event, token or None):
@@ -593,11 +872,13 @@ def _cleanup() -> None:
 
 async def poll_loop(bot: GoyBot, config: Config) -> None:
     global _primed
+    _load_state()
     while True:
         try:
             await poll_once(bot, config)
             _primed = True
             _cleanup()
+            _save_state()
         except asyncio.CancelledError:
             raise
         except Exception:

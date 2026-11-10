@@ -35,7 +35,7 @@ class Commit(_Base):
     message: str
     url: str
     author: CommitAuthor
-
+    distinct: bool = True
 
     added: list[str] = []
     removed: list[str] = []
@@ -50,15 +50,32 @@ class PushEvent(_Base):
     sender: GitHubUser
 
 
-def commit_message(event: PushEvent, ctx: EventCtx) -> str:
-    branch = event.ref.split("/")[-1]
+def commit_message(event: PushEvent, ctx: EventCtx) -> str | None:
+    branch = event.ref.removeprefix("refs/heads/")
     repo_link_str = (
         f'<a href="{event.repository.html_url}">'
         f"{_e(event.repository.full_name)}:{_e(branch)}</a>"
     )
 
     if not event.commits:
-        return f"<b>📏 On {repo_link_str} new empty push</b>"
+        return None
+
+    # Filter out non-distinct commits
+    commits = [c for c in event.commits if getattr(c, "distinct", True) is not False]
+
+    # Filter out pure merge commits if no code commits
+    def is_merge(c: Commit) -> bool:
+        msg = (c.message or "").strip()
+        return msg.startswith("Merge pull request #") or msg.startswith("Merge branch ")
+
+    code_commits = [c for c in commits if not is_merge(c)]
+    if commits and not code_commits:
+        has_file_changes = any(bool(c.added or c.removed or c.modified) for c in commits)
+        if not has_file_changes:
+            return None
+
+    if not commits:
+        return None
 
 
 
@@ -92,7 +109,7 @@ def commit_message(event: PushEvent, ctx: EventCtx) -> str:
             )
 
     blocks = []
-    for c in event.commits:
+    for c in commits:
         author_name = _e(c.author.name)
         if c.author.username:
             author_link = (
@@ -174,7 +191,7 @@ def commit_message(event: PushEvent, ctx: EventCtx) -> str:
 
     header = (
         f"<b>📏 On {repo_link_str} new commits!</b>\n"
-        f"{len(event.commits)} commits pushed.\n"
+        f"{len(commits)} commits pushed.\n"
         f'<a href="{event.compare}">Compare changes</a>\n\n'
     )
     return header + "\n".join(blocks)
