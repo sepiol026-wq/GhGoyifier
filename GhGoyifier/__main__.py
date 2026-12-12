@@ -8,6 +8,7 @@ import sys
 
 import coloredlogs
 from goygram import GoyGram
+from goygram.errors import BotAPITransportError
 
 from GhGoyifier import db
 from GhGoyifier.arguments import parse_arguments
@@ -53,13 +54,13 @@ async def main():
 
     try:
         await setup_bot_commands(bot, config)
-    except asyncio.TimeoutError:
-        logging.warning("Telegram command registration timed out; continuing with bot startup")
+    except (BotAPITransportError, asyncio.TimeoutError):
+        logging.warning("Telegram command registration was unavailable; continuing with bot startup")
     try:
         identity = await app.bot_req("getMe")
-    except asyncio.TimeoutError:
+    except (BotAPITransportError, asyncio.TimeoutError):
         identity = {}
-        logging.warning("Telegram identity request timed out; continuing with bot startup")
+        logging.warning("Telegram identity request was unavailable; continuing with bot startup")
     set_bot_username(identity.get("username"))
     logging.info("Bot started: @%s (%s)", identity.get("username", "unknown"), identity.get("id", "unknown"))
     polling_task = asyncio.create_task(poll_loop(bot, config))

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
 from goygram import GoyGram
+from goygram.errors import BotAPITransportError, FloodWaitError
 from goygram.types.kbd import KbdBuilder
 
 from GhGoyifier.anti_abuse import OutboundGuard, SilentDrop
@@ -34,14 +34,13 @@ class GoyBot:
             raise SilentDrop
         try:
             return await self.app.bot_req(method, **data)
-        except (asyncio.TimeoutError, aiohttp.ClientError):
+        except (BotAPITransportError, asyncio.TimeoutError, aiohttp.ClientError):
             if self.proxy_manager is not None:
                 await self.proxy_manager.failover()
             raise
-        except RuntimeError as exc:
-            match = re.search(r"retry after (\d+)", str(exc), re.IGNORECASE)
-            if "http 429" in str(exc) and match:
-                self.outbound_guard.trip(int(match.group(1)))
+        except FloodWaitError as exc:
+            if exc.code == 429:
+                self.outbound_guard.trip(exc.seconds)
             raise
 
     async def send_message(
